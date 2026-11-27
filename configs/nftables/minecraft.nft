@@ -1,0 +1,130 @@
+#!/usr/sbin/nft -f
+#
+# nftables ruleset for a Minecraft Java host (single server, proxy, or backend).
+# See docs/03-linux-firewall.md before loading this file.
+#
+# WARNING: "flush ruleset" below removes ALL existing nftables rules on this
+# host, including rules created by Docker, ufw, firewalld and fail2ban.
+# Do not load this file on a Docker or Pterodactyl/Wings host as-is.
+#
+# Check syntax first:   sudo nft -c -f minecraft.nft
+# Load:                 sudo nft -f minecraft.nft
+#
+# Values marked CHANGE_ME must be edited before use.
+
+flush ruleset
+
+# ---------------------------------------------------------------------------
+# Variables
+# ---------------------------------------------------------------------------
+
+# CHANGE_ME: your SSH port.
+define SSH_PORT = 22
+
+# CHANGE_ME: the public Minecraft port players connect to (proxy or single server).
+define MC_PORT = 25565
+
+# CHANGE_ME: backend server ports that only the proxy may reach.
+# Only used if this host runs backend servers behind a proxy on ANOTHER host.
+define BACKEND_PORTS = { 25566-25570 }
+
+# CHANGE_ME: IPv4 address(es) of your proxy host(s). 203.0.113.10 is a
+# documentation placeholder and will not work.
+define PROXY_IPV4 = { 203.0.113.10 }
+
+# CHANGE_ME: IPv6 address(es) of your proxy host(s). 2001:db8::10 is a
+# documentation placeholder and will not work.
+define PROXY_IPV6 = { 2001:db8::10 }
+
+
+table inet filter {
+
+    # Dynamic sets that track the new-connection rate of each source address.
+    # Entries expire after the timeout when a source stops connecting.
+    # If a set fills, new sources are not added and are not limited.
+    set mc_rate_v4 {
+        type ipv4_addr
+        size 65535
+        flags dynamic, timeout
+        timeout 1m
+    }
+
+    set mc_rate_v6 {
+        type ipv6_addr
+        size 65535
+        flags dynamic, timeout
+        timeout 1m
+    }
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        # Drop packets that conntrack cannot match to any valid state.
+        ct state invalid drop
+
+        # Allow replies to traffic this host started, and related ICMP errors.
+        ct state established,related accept
+
+        # Allow loopback (a proxy and backends on the same host talk over 127.0.0.1).
+        iif "lo" accept
+
+        # A new TCP connection must start with a bare SYN. Drop anything else
+        # that tries to open a connection.
+        tcp flags & (fin|syn|rst|ack) != syn ct state new drop
+
+        # ICMPv4: allow ping, rate limited. Error messages for existing
+        # connections are already accepted as "related" above.
+        ip protocol icmp icmp type echo-request limit rate 5/second accept
+
+        # ICMPv6: neighbor discovery is required for IPv6 to work at all.
+        # mld-listener-query keeps multicast listener reports flowing, which
+        # some switched networks need to keep delivering neighbor discovery.
+        icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, mld-listener-query } accept
+        icmpv6 type echo-request limit rate 5/second accept
+
+        # SSH. Before loading, read the lockout warning in docs/03-linux-firewall.md.
+        # To restrict SSH to known addresses, replace this line with e.g.:
+        #   ip saddr { 198.51.100.0/24 } tcp dport $SSH_PORT accept
+        tcp dport $SSH_PORT ct state new accept
+
+        # -------------------------------------------------------------------
+        # Section A: public game port.
+        # Keep on single servers and proxy hosts. Remove on backend-only hosts.
+        # -------------------------------------------------------------------
+
+        # Drop new connections from a source that exceeds the per-source rate.
+        # CHANGE_ME if needed: 10/second with a burst of 30 is deliberately
+        # permissive. Players behind CGNAT, schools or shared networks share
+        # one IP, and every server list refresh opens a new TCP connection.
+        # "meta nfproto" keeps each set on the right address family.
+        meta nfproto ipv4 tcp dport $MC_PORT ct state new update @mc_rate_v4 { ip saddr limit rate over 10/second burst 30 packets } counter drop
+        meta nfproto ipv6 tcp dport $MC_PORT ct state new update @mc_rate_v6 { ip6 saddr limit rate over 10/second burst 30 packets } counter drop
+
+        # Everything under the limit is allowed.
+        tcp dport $MC_PORT ct state new accept
+
+        # Geyser (Bedrock players) listens on UDP 19132 by default. Uncomment
+        # only if you run it:
+        # udp dport 19132 accept
+
+        # -------------------------------------------------------------------
+        # Section B: backend ports, reachable only from the proxy.
+        # Keep only on backend hosts whose proxy runs on another machine.
+        # No per-source rate limit here: every player arrives from the proxy IP.
+        # -------------------------------------------------------------------
+        ip saddr $PROXY_IPV4 tcp dport $BACKEND_PORTS ct state new accept
+        ip6 saddr $PROXY_IPV6 tcp dport $BACKEND_PORTS ct state new accept
+
+        # Query (UDP, query.port) and RCON (TCP 25575 by default) are not
+        # opened anywhere, so the drop policy closes them.
+    }
+
+    chain forward {
+        # Not for Docker hosts: Docker forwards published ports through this hook.
+        type filter hook forward priority filter; policy drop;
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+    }
+}
