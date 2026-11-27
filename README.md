@@ -45,7 +45,7 @@ They cannot stop a volumetric DDoS. When an attack sends more traffic than your 
 
 ## Need network-level protection?
 
-If attacks are filling your link, you need filtering in front of your server. Clouduxe offers DDoS-protected Minecraft hosting: https://clouduxe.com/ddos-protection/game-servers/minecraft
+If attacks are filling your link, you need filtering in front of your server. Clouduxe offers DDoS-protected Minecraft hosting: https://clouduxe.com/ddos-protection/minecraft
 
 ## Contributing
 
